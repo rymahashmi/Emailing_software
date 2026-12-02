@@ -296,6 +296,9 @@ REST_FRAMEWORK = {
         "test-email": "10/hour",
         "webhook": "600/minute",
         "auth": "20/minute",
+        # Authenticated "change password": limited per user (not per IP) so a hijacked session cannot
+        # brute-force the current password. See accounts.views.ChangePasswordView.
+        "password-change": "10/hour",
         "cron": "120/minute",
         # NEW (Signup Forms feature) — per-IP limits on the two public,
         # unauthenticated signup-form endpoints (see signup_forms/views.py).

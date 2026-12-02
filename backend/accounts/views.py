@@ -7,7 +7,7 @@ from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.views import TokenObtainPairView
 
-from .serializers import EmailTokenObtainPairSerializer, RegisterSerializer, UserSerializer
+from .serializers import ChangePasswordSerializer, EmailTokenObtainPairSerializer, RegisterSerializer, UserSerializer
 
 User = get_user_model()
 
@@ -73,6 +73,51 @@ class MeView(generics.RetrieveUpdateAPIView):
 
     def get_object(self):
         return self.request.user
+
+
+class ChangePasswordView(APIView):
+    """
+    POST /api/auth/change-password/ {current_password, new_password, new_password_confirm}
+
+    Lets ANY signed-in user (platform admin, company admin, company user) change their OWN password. The
+    target account is always ``request.user``: no user/company id is read from the request, so a tenant can
+    never touch another tenant's (or another user's) credentials.
+
+    On success the password is re-hashed with Django's configured hasher (``set_password``, same path as
+    sign-up / invitation / reset), every refresh token issued before now is blacklisted (signing out other
+    devices and any stolen session), and a fresh access/refresh pair is returned so THIS session carries on.
+    Failures are always 400 (never 401/403): the frontend treats those as an expired session and would sign
+    the user out for merely mistyping their current password.
+    """
+
+    permission_classes = [IsAuthenticated]
+    throttle_scope = "password-change"   # per-user limit: slows guessing the current password from a hijacked session
+
+    def post(self, request):
+        from django.db import transaction
+        from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken, OutstandingToken
+
+        from tenancy.services import audit
+
+        serializer = ChangePasswordSerializer(data=request.data, context={"request": request})
+        serializer.is_valid(raise_exception=True)
+
+        user = request.user
+        with transaction.atomic():
+            user.set_password(serializer.validated_data["new_password"])
+            user.save(update_fields=["password"])
+            # Sign out every other session: blacklist all refresh tokens issued so far.
+            BlacklistedToken.objects.bulk_create(
+                [BlacklistedToken(token=t) for t in OutstandingToken.objects.filter(user=user, blacklistedtoken__isnull=True)],
+                ignore_conflicts=True,
+            )
+            audit(user, "user.password_changed", company=user.company, target=user)   # no password data is ever logged
+
+        refresh = RefreshToken.for_user(user)
+        return Response(
+            {"detail": "Your password has been changed successfully.", "access": str(refresh.access_token), "refresh": str(refresh)},
+            status=status.HTTP_200_OK,
+        )
 
 
 

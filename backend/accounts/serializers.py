@@ -1,7 +1,10 @@
 from django.contrib.auth import get_user_model
 from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework import serializers
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
+
+from common.validators import StrongPasswordValidator
 
 User = get_user_model()
 
@@ -85,3 +88,41 @@ class EmailTokenObtainPairSerializer(TokenObtainPairSerializer):
         data = super().validate(attrs)
         data["user"] = UserSerializer(self.user).data
         return data
+
+
+class ChangePasswordSerializer(serializers.Serializer):
+    """
+    Validates POST /api/auth/change-password/ for the AUTHENTICATED user only (the account is always
+    ``request.user``; nothing in the payload can select another user or company).
+
+    Order matters: the current password is verified first, so a caller who does not know it learns nothing
+    about the new-password rules.
+    """
+
+    current_password = serializers.CharField(write_only=True, trim_whitespace=False, style={"input_type": "password"})
+    new_password = serializers.CharField(write_only=True, trim_whitespace=False, style={"input_type": "password"})
+    new_password_confirm = serializers.CharField(write_only=True, trim_whitespace=False, style={"input_type": "password"})
+
+    def validate_current_password(self, value):
+        user = self.context["request"].user
+        if not user.check_password(value):
+            raise serializers.ValidationError("Current password is incorrect.")
+        return value
+
+    def validate(self, attrs):
+        user = self.context["request"].user
+        new, confirm, current = attrs["new_password"], attrs["new_password_confirm"], attrs["current_password"]
+        if new != confirm:
+            raise serializers.ValidationError({"new_password_confirm": ["New passwords do not match."]})
+        if new == current:
+            raise serializers.ValidationError({"new_password": ["New password must be different from your current password."]})
+        problems = []
+        # Run both validators and report every unmet rule at once (rather than one failure per attempt).
+        for check in (validate_password, StrongPasswordValidator().validate):   # project validators, then strength rules
+            try:
+                check(new, user)
+            except DjangoValidationError as exc:
+                problems.extend(m for m in exc.messages if m not in problems)
+        if problems:
+            raise serializers.ValidationError({"new_password": problems})
+        return attrs
